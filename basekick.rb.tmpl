@@ -1,0 +1,46 @@
+# typed: false
+# frozen_string_literal: true
+
+# Homebrew formula for basekick, Basekick's CLI and MCP server.
+#
+# GENERATED FILE: rendered by Basekick-Labs/basekick-cli's publish workflow
+# (render-formula.sh) from its basekick.rb.tmpl and the signed SHA256SUMS of
+# release @VERSION@. Don't edit by hand: the next release replaces it.
+#
+# Install:  brew install basekick-labs/tap/basekick
+class Basekick < Formula
+  desc "Basekick's CLI and MCP server: a cloud your coding agent operates"
+  homepage "https://basekick.ai"
+  version "@VERSION@"
+  license :cannot_represent
+
+  on_macos do
+    on_arm do
+      url "https://github.com/Basekick-Labs/basekick-cli/releases/download/v@VERSION@/basekick_@VERSION@_darwin_arm64.tar.gz"
+      sha256 "@SHA256_darwin_arm64@"
+    end
+    on_intel do
+      url "https://github.com/Basekick-Labs/basekick-cli/releases/download/v@VERSION@/basekick_@VERSION@_darwin_amd64.tar.gz"
+      sha256 "@SHA256_darwin_amd64@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/Basekick-Labs/basekick-cli/releases/download/v@VERSION@/basekick_@VERSION@_linux_arm64.tar.gz"
+      sha256 "@SHA256_linux_arm64@"
+    end
+    on_intel do
+      url "https://github.com/Basekick-Labs/basekick-cli/releases/download/v@VERSION@/basekick_@VERSION@_linux_amd64.tar.gz"
+      sha256 "@SHA256_linux_amd64@"
+    end
+  end
+
+  def install
+    bin.install "basekick"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/basekick --version")
+  end
+end
