@@ -88,9 +88,9 @@ jobs:
       # the access it's for in the answer's permissions (the tap is public,
       # so reading it alone proves nothing; that field may report the
       # account's role rather than the token's own grant, so a read-only
-      # PAT of an admin can still pass: a token of another account can't),
-      # and carry an expiry (a fine-grained PAT, rotated yearly). curl never
-      # echoes the header; GitHub masks the secret.
+      # PAT of an admin can still pass: a token of another account can't);
+      # its expiry is logged, or that it has none. curl never echoes the
+      # header; GitHub masks the secret.
       - name: Refuse to start without working tokens
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -104,8 +104,9 @@ jobs:
             printf '%s' "$body" | jq -e --arg a "$4" '.permissions[$a] == true' >/dev/null ||
               { echo "::error::$1 hasn't $4 access to $3 (the wrong token in this slot?)"; exit 1; }
             exp=$(grep -i '^github-authentication-token-expiration:' "$hdr" | cut -d' ' -f2- | tr -d '\r' || true)
-            [ -n "$exp" ] || { echo "::error::$1 has no expiry: use a fine-grained PAT with one (a year)"; exit 1; }
-            echo "::notice::$1 expires $exp"
+            # A token with no expiry is accepted, as arcli's release does (the
+            # owner, 2026-12-18): rotating it is the owner's, by hand.
+            echo "::notice::$1 expires ${exp:-never: no expiration header (classic PAT?)}"
           }
           probe HOMEBREW_TAP_TOKEN "$HOMEBREW_TAP_TOKEN" Basekick-Labs/homebrew-tap push
           probe PLATFORM_READ_TOKEN "$PLATFORM_READ_TOKEN" "$PLATFORM" pull
