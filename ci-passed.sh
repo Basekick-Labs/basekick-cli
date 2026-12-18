@@ -2,7 +2,8 @@
 # ci-passed.sh <sha>: exits 0 only if GitHub's own record of the platform
 # repo's workflow runs shows a run of .github/workflows/ci.yml (make ci),
 # dispatched by hand on main for exactly <sha>, that succeeded, its ci job
-# included (#613, INV-106). The publish workflow refuses to build otherwise.
+# included, run on a GitHub-hosted runner or one of Olivia's CI runners
+# (#613, #622, INV-106). The publish workflow refuses to build otherwise.
 # A commit status is never asked: anyone with statuses: write can post one,
 # and a run record can't be posted.
 #
@@ -11,11 +12,23 @@
 # head_sha), then publish.
 #
 #   GH_TOKEN         a token that reads the platform repo's Actions (the
-#                    reader App's: Contents and Actions, Read)
+#                    release's PLATFORM_READ_TOKEN: Contents and Actions,
+#                    Read)
 #   PLATFORM         the repo, default Basekick-Labs/basekick-platform
 #   CI_PASSED_TEST_API  tests only: a fake API's base. The real one is
 #                    fixed, so no stray variable (Actions' GITHUB_API_URL)
 #                    can send the token, or the answer, elsewhere.
+#
+# The runner fields: a GitHub-hosted job's (runner_group_id 0,
+# runner_group_name "GitHub Actions"), or, since this private repo's hosted
+# runners are billing-blocked (2026-12-18, INV-106), one of Olivia's CI
+# runners' (group 1, "Default",
+# runner olivia-<n>, label basekick-ci), as their job records show. If a
+# release's dispatch passes but this refuses it, read the run's job record
+# (gh api repos/Basekick-Labs/basekick-platform/actions/runs/<id>/jobs -q
+# '.jobs[] | {name, runner_group_id, runner_group_name, runner_name, labels}')
+# and change this and cipassed_test.go's fixture only to what those
+# runners report.
 set -eu
 
 [ "$#" -eq 1 ] || { echo "usage: $0 <commit sha>" >&2; exit 2; }
@@ -41,9 +54,18 @@ runs=$(get "/repos/$repo/actions/workflows/ci.yml/runs?event=workflow_dispatch&b
 
 for id in $runs; do
 	case "$id" in *[!0-9]* | "") echo "ci-passed: a run ID that isn't a number" >&2; exit 1 ;; esac
-	# The run's ci job ran and passed: never a run whose job was skipped.
+	# The run's ci job ran and passed (never a run whose job was skipped),
+	# on GitHub's own runners (group 0, "GitHub Actions", a named runner),
+	# or on one of Olivia's CI runners (group 1, "Default", olivia-<n>,
+	# labelled basekick-ci). Olivia's word on make ci is inside INV-106's
+	# trust base (the build itself runs on GitHub's runners): whoever
+	# controls it can report any result. Any other runner fails closed.
 	if get "/repos/$repo/actions/runs/$id/jobs?per_page=100" |
-		jq -e --arg sha "$sha" '[.jobs[] | select(.name == "ci" and .head_sha == $sha and .status == "completed" and .conclusion == "success")] | length > 0' >/dev/null; then
+		jq -e --arg sha "$sha" '[.jobs[] | select(.name == "ci" and .head_sha == $sha and .status == "completed" and .conclusion == "success"
+			and (.runner_group_id | type) == "number"
+			and ((.runner_group_id == 0 and .runner_group_name == "GitHub Actions" and (.runner_name | type) == "string" and .runner_name != "")
+				or (.runner_group_id == 1 and .runner_group_name == "Default" and (.runner_name | type) == "string"
+					and (.runner_name | test("^olivia-[0-9]+$")) and (.labels | index("basekick-ci")) != null)))] | length > 0' >/dev/null; then
 		echo "ci-passed: ci.yml passed $sha on main (run $id)"
 		exit 0
 	fi

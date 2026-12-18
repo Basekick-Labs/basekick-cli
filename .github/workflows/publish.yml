@@ -11,21 +11,30 @@
 #            records, with this repo's own ci-passed.sh, that the platform's
 #            ci.yml (make ci), dispatched on main, passed it. It runs no
 #            platform code.
-#   build    (release-build, no reviewer) checks the commit out and revokes
-#            its token; the platform's code then runs only in an
-#            unprivileged container, with no network while it builds.
-#   publish  (release: the owner approves again, having seen the build)
+#   build    (release-build, no reviewer) checks the commit out with the
+#            read PAT, keeping no credential; the platform's code then runs
+#            only in an unprivileged container, with no token and no
+#            network while it builds.
+#   publish  (release-publish: the owner approves again, having seen the
+#            build; it holds no secret)
 #            signs, pushes the image built from the signed archives, and
 #            releases. It runs no platform code.
 #   tap      (release-tap, no reviewer) renders the formula from this
 #            repo's template and the published, signature-checked
-#            SHA256SUMS, and pushes it with the tap App. No platform code.
+#            SHA256SUMS, and pushes it with the tap token. No platform code.
 # A dry run stops after build, and uploads no binaries.
 #
-# Environments (deployment branch: main only, in each):
-#   release        vars.READER_APP_CLIENT_ID, secrets.READER_APP_KEY
-#   release-build  vars.READER_APP_CLIENT_ID, secrets.READER_APP_KEY
-#   release-tap    vars.TAP_APP_CLIENT_ID, secrets.TAP_APP_KEY
+# Environments (deployment branch: main only, in each), holding
+# fine-grained PATs as arcli's release does (the owner, 2026-12-18), never
+# repository secrets, which any branch workflow of a writer could read:
+#   release        secrets.PLATFORM_READ_TOKEN (basekick-platform: Contents
+#                  and Actions, Read), secrets.HOMEBREW_TAP_TOKEN (checked
+#                  first, as arcli does): the gate only
+#   release-publish  none (the owner as reviewer): publish, which needs
+#                  neither PAT
+#   release-build  secrets.PLATFORM_READ_TOKEN
+#   release-tap    secrets.HOMEBREW_TAP_TOKEN (homebrew-tap: Contents, Read
+#                  and write)
 name: publish
 
 on:
@@ -73,21 +82,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: A token that reads the platform's source
-        id: reader
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.READER_APP_CLIENT_ID }}
-          private-key: ${{ secrets.READER_APP_KEY }}
-          owner: Basekick-Labs
-          repositories: basekick-platform
-          permission-contents: read
-          permission-actions: read # ci.yml's run records
+      # arcli's preflight: the formula is the release's last step, so a
+      # missing, expired or under-scoped tap token would surface only after
+      # the release is public. Each token must reach its repository, with
+      # the access it's for in the answer's permissions (the tap is public,
+      # so reading it alone proves nothing; that field may report the
+      # account's role rather than the token's own grant, so a read-only
+      # PAT of an admin can still pass: a token of another account can't),
+      # and carry an expiry (a fine-grained PAT, rotated yearly). curl never
+      # echoes the header; GitHub masks the secret.
+      - name: Refuse to start without working tokens
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          PLATFORM_READ_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
+        run: |
+          probe() { # probe NAME TOKEN REPO ACCESS: ACCESS is a permissions field (pull, push)
+            [ -n "$2" ] || { echo "::error::$1 isn't set in this environment"; exit 1; }
+            hdr=$(mktemp)
+            body=$(curl --proto '=https' --tlsv1.2 -fsS -D "$hdr" -H "Authorization: Bearer $2" \
+              "https://api.github.com/repos/$3") || { echo "::error::$1 can't reach $3 (expired, or another repository?)"; exit 1; }
+            printf '%s' "$body" | jq -e --arg a "$4" '.permissions[$a] == true' >/dev/null ||
+              { echo "::error::$1 hasn't $4 access to $3 (the wrong token in this slot?)"; exit 1; }
+            exp=$(grep -i '^github-authentication-token-expiration:' "$hdr" | cut -d' ' -f2- | tr -d '\r' || true)
+            [ -n "$exp" ] || { echo "::error::$1 has no expiry: use a fine-grained PAT with one (a year)"; exit 1; }
+            echo "::notice::$1 expires $exp"
+          }
+          probe HOMEBREW_TAP_TOKEN "$HOMEBREW_TAP_TOKEN" Basekick-Labs/homebrew-tap push
+          probe PLATFORM_READ_TOKEN "$PLATFORM_READ_TOKEN" "$PLATFORM" pull
 
       - name: The tag's commit, on main
         id: commit
         env:
-          GH_TOKEN: ${{ steps.reader.outputs.token }}
+          GH_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
         run: |
           ref=$(gh api "repos/$PLATFORM/git/ref/tags/cli/v$VERSION") || { echo "no tag cli/v$VERSION"; exit 1; }
           type=$(printf '%s' "$ref" | jq -r .object.type)
@@ -108,7 +134,7 @@ jobs:
 
       - name: The platform's ci.yml (make ci), dispatched on main, passed that commit
         env:
-          GH_TOKEN: ${{ steps.reader.outputs.token }}
+          GH_TOKEN: ${{ secrets.PLATFORM_READ_TOKEN }}
         run: ./ci-passed.sh "${{ steps.commit.outputs.commit }}"
 
   build:
@@ -120,30 +146,18 @@ jobs:
       # The platform's toolchain (go.mod's toolchain line), by digest.
       GO_IMAGE: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
     steps:
-      - name: A token that reads the platform's source
-        id: reader
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.READER_APP_CLIENT_ID }}
-          private-key: ${{ secrets.READER_APP_KEY }}
-          owner: Basekick-Labs
-          repositories: basekick-platform
-          permission-contents: read
-          skip-token-revoke: true # revoked below, before the build
-
+      # The read PAT is used by this step only, and not kept: no
+      # credential is persisted in the checkout, and the platform's code
+      # then runs only in the container below, which gets no token, no
+      # runner credential and, while it builds, no network.
       - name: The source, at that commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Basekick-Labs/basekick-platform
           ref: ${{ needs.gate.outputs.commit }}
-          token: ${{ steps.reader.outputs.token }}
+          token: ${{ secrets.PLATFORM_READ_TOKEN }}
           path: src
           persist-credentials: false
-
-      - name: Revoke the token before any platform code runs
-        env:
-          GH_TOKEN: ${{ steps.reader.outputs.token }}
-        run: gh api -X DELETE /installation/token
 
       - name: Build, check and pack, in an unprivileged container
         run: |
@@ -184,7 +198,7 @@ jobs:
     needs: [gate, build]
     if: github.ref == 'refs/heads/main' && !inputs.dry_run
     runs-on: ubuntu-24.04
-    environment: release
+    environment: release-publish # no secrets: it needs neither PAT
     permissions:
       contents: write # this repo's release
       packages: write # ghcr.io/basekick-labs/basekick
@@ -299,6 +313,8 @@ jobs:
           [ "$(grep -c "$IMAGE@$PLACEHOLDER" out/server.json)" -eq 1 ] || { echo "server.json has no one placeholder"; exit 1; }
           sed -i "s|$IMAGE@$PLACEHOLDER|$IMAGE@$DIGEST|" out/server.json
           jq -e --arg ref "$IMAGE@$DIGEST" '[.packages[] | select(.registryType == "oci" and .identifier == $ref)] | length == 1' out/server.json >/dev/null
+          # server.json signed too: registry.yml publishes only a signed one.
+          cosign sign-blob --yes --bundle out/server.json.sigstore.json out/server.json
 
       - name: The release, whole as a draft, then published
         if: steps.state.outputs.published != 'true'
@@ -312,7 +328,7 @@ jobs:
             "basekick_${v}_darwin_arm64.tar.gz" "basekick_${v}_darwin_amd64.tar.gz" "basekick_${v}_linux_amd64.tar.gz" \
             "basekick_${v}_linux_arm64.tar.gz" "basekick_${v}_windows_amd64.zip" \
             "basekick-mcp_${v}_darwin_universal.mcpb" "basekick-mcp_${v}_windows_amd64.mcpb" \
-            SHA256SUMS SHA256SUMS.sigstore.json server.json
+            SHA256SUMS SHA256SUMS.sigstore.json server.json server.json.sigstore.json
           gh release edit "v$v" -R "$GH_REPO" --draft=false --latest="$LATEST"
 
       - name: The image's tags
@@ -369,23 +385,12 @@ jobs:
           public/render-formula.sh "$VERSION" sums/SHA256SUMS public/basekick.rb.tmpl >basekick.rb
           echo "bump=true" >>"$GITHUB_OUTPUT"
 
-      - name: A token that writes the tap
-        if: steps.formula.outputs.bump == 'true'
-        id: tap
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.TAP_APP_KEY }}
-          owner: Basekick-Labs
-          repositories: homebrew-tap
-          permission-contents: write
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.formula.outputs.bump == 'true'
         with:
           repository: Basekick-Labs/homebrew-tap
           ref: main
-          token: ${{ steps.tap.outputs.token }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
 
       - name: The tap's formula

@@ -1,0 +1,137 @@
+# Publishes a release's server.json to the official MCP Registry (#613,
+# decision 8; the plan's "Catalogs"). This is Basekick-Labs/basekick-cli's
+# .github/workflows/registry.yml; its source of truth is the platform's
+# deploy/cli/, copied in by pull request, like publish.yml.
+#
+# Started by hand on main, once per version, after publish has released it.
+# The registry's versions can't be withdrawn, so it publishes only what it
+# has verified as this repo's own release:
+#   - the release published (not a draft) and immutable;
+#   - SHA256SUMS and server.json, each signed by publish.yml on main;
+#     SHA256SUMS naming this version;
+#   - server.json naming this version, exactly the template's keys (no
+#     remotes), and exactly three packages: this release's two bundles at
+#     their URLs with the sha256 the signed SHA256SUMS lists, and one image
+#     by digest, signed by publish.yml for this version and the commit
+#     SHA256SUMS names.
+# Then it logs in to the registry by our DNS proof (the namespace
+# ai.basekick/basekick: a TXT record on basekick.ai's apex) and publishes.
+#
+# Environment registry (deployment branch: main only; the owner as required
+# reviewer; created before the workflow is, so a first dispatch can't make
+# it unprotected): secrets.MCP_PRIVATE_KEY, the Ed25519 key's hex, whose
+# public half is the TXT record. It holds nothing else; only the login step
+# sees it.
+name: registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The released version, X.Y.Z"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: registry
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  GH_REPO: Basekick-Labs/basekick-cli
+  IMAGE: ghcr.io/basekick-labs/basekick
+  IDENTITY: https://github.com/Basekick-Labs/basekick-cli/.github/workflows/publish.yml@refs/heads/main
+  ISSUER: https://token.actions.githubusercontent.com
+  # mcp-publisher, verified against its own release workflow's signature.
+  MCP_PUBLISHER_VERSION: v1.8.34
+  # Its linux_amd64 archive's sha256 too: the upstream release isn't
+  # immutable, so a re-signed moved tag still fails here.
+  MCP_PUBLISHER_SHA256: 30151c42b54148b753b35822aad96b3c408455adbd253a88a41acf94b00a8692
+  DOMAIN: basekick.ai
+
+jobs:
+  registry:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: registry
+    permissions:
+      contents: read # this repo's release assets
+    steps:
+      - name: The version
+        run: |
+          case "$VERSION" in *[!0-9.]* | "" | .* | *. | *..*) echo "not X.Y.Z: $VERSION"; exit 1 ;; esac
+          [ "$(printf '%s' "$VERSION" | tr -cd . | wc -c)" -eq 2 ] || { echo "not X.Y.Z: $VERSION"; exit 1; }
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: The published release's signed SHA256SUMS and server.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GH_REPO/releases/tags/v$VERSION" --jq '.draft == false and .immutable == true' | grep -qx true ||
+            { echo "v$VERSION isn't a published, immutable release"; exit 1; }
+          mkdir rel && cd rel
+          gh release download "v$VERSION" -R "$GH_REPO" -p SHA256SUMS -p SHA256SUMS.sigstore.json -p server.json -p server.json.sigstore.json
+          for f in SHA256SUMS server.json; do
+            cosign verify-blob --bundle "$f.sigstore.json" --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer "$ISSUER" --certificate-github-workflow-trigger workflow_dispatch "$f"
+          done
+          # shellcheck disable=SC2046 # the signed first line's fields: "# basekick X.Y.Z <commit>"
+          set -- $(head -n 1 SHA256SUMS)
+          [ "$#" -eq 4 ] && [ "$1 $2 $3" = "# basekick $VERSION" ] || { echo "SHA256SUMS isn't this version's"; exit 1; }
+          case "$4" in *[!0-9a-f]* | "") echo "SHA256SUMS names no commit"; exit 1 ;; esac
+          [ "${#4}" -eq 40 ] || { echo "SHA256SUMS names no commit"; exit 1; }
+          echo "COMMIT=$4" >>"$GITHUB_ENV"
+
+      - name: server.json is this release's
+        working-directory: rel
+        run: |
+          base="https://github.com/$GH_REPO/releases/download/v$VERSION"
+          jq -e --arg v "$VERSION" '.name == "ai.basekick/basekick" and .version == $v
+            and (keys == (["$schema", "description", "name", "packages", "repository", "title", "version", "websiteUrl"] | sort))' server.json >/dev/null ||
+            { echo "server.json isn't ai.basekick/basekick $VERSION with exactly the template's keys"; exit 1; }
+          # Exactly the two bundles, at this release's URLs, with the signed
+          # sums, then one image by digest; nothing else in any package.
+          for b in darwin_universal windows_amd64; do
+            name="basekick-mcp_${VERSION}_$b.mcpb"
+            sum=$(awk -v n="$name" '$2 == n { print $1 }' SHA256SUMS)
+            case "$sum" in *[!0-9a-f]* | "") echo "SHA256SUMS lists no $name"; exit 1 ;; esac
+            jq -e --arg url "$base/$name" --arg sum "$sum" \
+              '[.packages[] | select(. == {registryType: "mcpb", identifier: $url, fileSha256: $sum, transport: {type: "stdio"}})] | length == 1' \
+              server.json >/dev/null || { echo "server.json's $b bundle isn't the release's"; exit 1; }
+          done
+          jq -e --arg image "$IMAGE@sha256:" '(.packages | length) == 3
+            and ([.packages[] | select(.registryType == "oci" and (.identifier | startswith($image))
+                 and (keys == (["environmentVariables", "identifier", "registryType", "transport"]))
+                 and .transport == {type: "stdio"}
+                 and ([.environmentVariables[].name] == ["BASEKICK_TOKEN"]))] | length) == 1' server.json >/dev/null ||
+            { echo "server.json's image package isn't ours"; exit 1; }
+          ref=$(jq -r '.packages[] | select(.registryType == "oci") | .identifier' server.json)
+          hex=${ref#"$IMAGE@sha256:"}
+          case "$hex" in *[!0-9a-f]* | "") echo "server.json names no image"; exit 1 ;; esac
+          [ "${#hex}" -eq 64 ] || { echo "server.json names no image"; exit 1; }
+          cosign verify "$ref" -a "version=$VERSION" -a "commit=$COMMIT" --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" --certificate-github-workflow-trigger workflow_dispatch >/dev/null
+
+      - name: mcp-publisher, verified
+        run: |
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$base/$archive"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive.sigstore.json" "$base/$archive.sigstore.json"
+          echo "$MCP_PUBLISHER_SHA256  $archive" | sha256sum --check --strict
+          cosign verify-blob --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer "$ISSUER" "$archive"
+          tar -xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Log in by our DNS proof
+        env:
+          MCP_PRIVATE_KEY: ${{ secrets.MCP_PRIVATE_KEY }}
+        run: ./mcp-publisher login dns --domain "$DOMAIN"
+
+      - name: Publish
+        working-directory: rel
+        run: ../mcp-publisher publish server.json
