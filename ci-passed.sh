@@ -44,8 +44,17 @@ get() { # get <path>: the API's JSON, HTTPS only
 		-H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$api$1"
 }
 
+# An API error is said as one, never read as "no run": a token without
+# Actions: Read gets a 403 here (the first dry run of 0.1.0, 2026-12-18).
+refused() {
+	echo "ci-passed: GitHub's API refused $1 (the HTTP error above): does the token have Contents and Actions, Read, on $repo?" >&2
+	exit 1
+}
+
 # The filters in the query narrow it; the record's own fields decide.
-runs=$(get "/repos/$repo/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&head_sha=$sha&status=success&per_page=100" |
+answer=$(get "/repos/$repo/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&head_sha=$sha&status=success&per_page=100") ||
+	refused "ci.yml's run records"
+runs=$(printf '%s' "$answer" |
 	jq -r --arg sha "$sha" --arg repo "$repo" '.workflow_runs[]
 		| select(.path == ".github/workflows/ci.yml" and .event == "workflow_dispatch" and .head_branch == "main"
 			and .head_sha == $sha and .status == "completed" and .conclusion == "success"
@@ -60,7 +69,8 @@ for id in $runs; do
 	# labelled basekick-ci). Olivia's word on make ci is inside INV-106's
 	# trust base (the build itself runs on GitHub's runners): whoever
 	# controls it can report any result. Any other runner fails closed.
-	if get "/repos/$repo/actions/runs/$id/jobs?per_page=100" |
+	jobs=$(get "/repos/$repo/actions/runs/$id/jobs?per_page=100") || refused "run $id's jobs"
+	if printf '%s' "$jobs" |
 		jq -e --arg sha "$sha" '[.jobs[] | select(.name == "ci" and .head_sha == $sha and .status == "completed" and .conclusion == "success"
 			and (.runner_group_id | type) == "number"
 			and ((.runner_group_id == 0 and .runner_group_name == "GitHub Actions" and (.runner_name | type) == "string" and .runner_name != "")
