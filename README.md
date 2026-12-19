@@ -14,7 +14,7 @@ Basekick opens to everyone in January 2027. Until then, signing up needs an invi
 curl -fsSL https://basekick.ai/install | sh
 ```
 
-It installs to `~/.local/bin` without `sudo`, and checks the download against the release's `SHA256SUMS` (and that file's signature, if `cosign` is installed). `BASEKICK_VERSION=X.Y.Z` pins a version, and `BASEKICK_INSTALL_DIR` picks the directory.
+It installs to `~/.local/bin` without `sudo`, and checks the download against the release's `SHA256SUMS` (and that file's signature, if `cosign` is installed). `BASEKICK_VERSION=X.Y.Z` pins a version, and `BASEKICK_INSTALL_DIR` picks the directory. In GitHub Actions it appends that directory to `$GITHUB_PATH`, so later steps find `basekick`. `BASEKICK_RELEASES_URL` downloads from a mirror instead of this repository's releases: the checksums then come from that mirror too, so only `cosign` can show the download is Basekick's, and the script warns when it isn't installed.
 
 **Homebrew** (macOS and Linux):
 
